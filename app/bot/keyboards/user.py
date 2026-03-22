@@ -24,3 +24,15 @@ def devices_menu() -> InlineKeyboardMarkup:
     builder.button(text="⬅️ Назад", callback_data="user:menu")
     builder.adjust(1)
     return builder.as_markup()
+
+
+def subscription_menu(url: str, user_id: int | None = None) -> InlineKeyboardMarkup:
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🔗 Перейти к подписке", url=url)
+    builder.button(text="⬅️ Назад", callback_data="user:menu")
+
+    if user_id is not None and user_id in settings.admin_ids:
+        builder.button(text="🛠 Админка", callback_data="admin:menu")
+
+    builder.adjust(1)
+    return builder.as_markup()

@@ -2,7 +2,7 @@ from aiogram import F, Router
 from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 
-from app.bot.keyboards.user import devices_menu, main_user_menu
+from app.bot.keyboards.user import devices_menu, main_user_menu, subscription_menu
 from app.db.session import SessionLocal
 from app.services.devices import DeviceService
 from app.services.subscriptions import SubscriptionService
@@ -126,11 +126,10 @@ async def get_subscription_callback(callback: CallbackQuery) -> None:
 
     await callback.message.edit_text(
         "📦 <b>Ваша подписка</b>\n\n"
-        f"<code>{url}</code>",
-        reply_markup=main_user_menu(callback.from_user.id),
+        "Нажмите кнопку ниже, чтобы открыть страницу подписки.",
+        reply_markup=subscription_menu(url, callback.from_user.id),
     )
     await callback.answer()
-
 
 @router.callback_query(F.data == "user:devices")
 async def devices_callback(callback: CallbackQuery) -> None:
