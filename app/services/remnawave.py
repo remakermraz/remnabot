@@ -339,7 +339,7 @@ class RemnawaveClient:
 
     async def ping(self) -> bool:
         try:
-            await self.get_all_users(page=1, size=1)
+            await self.get_all_users(start=0, size=1)
             return True
         except Exception:
             return False
@@ -351,29 +351,121 @@ class RemnawaveClient:
     async def get_all_users(
         self,
         *,
-        page: int | None = None,
+        start: int | None = None,
         size: int | None = None,
     ) -> dict[str, Any]:
         params: dict[str, Any] = {}
-        if page is not None:
-            params["page"] = page
+        if start is not None:
+            params["start"] = start
         if size is not None:
             params["size"] = size
 
-        result = await self._request("GET", "/api/users", params=params or None)
+        result = await self._request(
+            "GET",
+            "/api/users",
+            params=params or None,
+        )
         data = self._unwrap(result.data)
 
         if isinstance(data, dict):
             return data
 
-        users = self._pick_first_list(data)
+        users = self._pick_first_list(data, "users", "items", "data")
         return {"users": users, "total": len(users)}
 
-    async def get_user_by_uuid(self, user_uuid: str) -> dict[str, Any] | None:
+    @staticmethod
+    def _extract_users(data: Any) -> list[dict[str, Any]]:
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+
+        if not isinstance(data, dict):
+            return []
+
+        for key in ("users", "items", "data"):
+            value = data.get(key)
+
+            if isinstance(value, list):
+                return [item for item in value if isinstance(item, dict)]
+
+            if isinstance(value, dict):
+                for nested_key in ("users", "items", "data"):
+                    nested = value.get(nested_key)
+                    if isinstance(nested, list):
+                        return [item for item in nested if isinstance(item, dict)]
+
+        return []
+
+    async def _iter_all_users(
+        self,
+        *,
+        batch_size: int = 250,
+    ):
+        start = 0
+        seen_ids: set[str] = set()
+
+        while True:
+            data = await self.get_all_users(start=start, size=batch_size)
+            users = self._extract_users(data)
+
+            if not users:
+                break
+
+            new_users = 0
+
+            for user in users:
+                identity = str(
+                    user.get("id")
+                    or user.get("shortUuid")
+                    or user.get("username")
+                    or ""
+                )
+
+                if identity and identity in seen_ids:
+                    continue
+
+                if identity:
+                    seen_ids.add(identity)
+
+                new_users += 1
+                yield user
+
+            total = data.get("total") if isinstance(data, dict) else None
+            start += len(users)
+
+            if isinstance(total, int) and start >= total:
+                break
+            if len(users) < batch_size:
+                break
+            if new_users == 0:
+                break
+            if start > 100000:
+                break
+
+    @staticmethod
+    def _coerce_user_id(value: str | int | None) -> int | None:
+        if value is None:
+            return None
+        if isinstance(value, int):
+            return value
+
+        text = str(value).strip()
+        if not text or not text.isdigit():
+            return None
+
+        return int(text)
+
+    async def get_user_by_id(
+        self,
+        user_id: str | int,
+    ) -> dict[str, Any] | None:
+        numeric_id = self._coerce_user_id(user_id)
+        if numeric_id is None:
+            return None
+
         try:
             result = await self._request(
                 "GET",
-                f"/api/users/{quote(user_uuid, safe='')}",
+                f"/api/users/{numeric_id}",
             )
             data = self._unwrap(result.data)
 
@@ -381,71 +473,106 @@ class RemnawaveClient:
                 return data["user"]
             if isinstance(data, dict):
                 return data
+
+        except RemnawaveAPIError as exc:
+            if exc.status_code not in (400, 404):
+                raise
+
+        return None
+
+    async def get_user_by_uuid(
+        self,
+        user_uuid: str | int,
+    ) -> dict[str, Any] | None:
+        # Legacy-compatible alias. Remnawave 3.x uses numeric user id.
+        return await self.get_user_by_id(user_uuid)
+
+    async def get_user_by_username(
+        self,
+        username: str,
+    ) -> dict[str, Any] | None:
+        try:
+            result = await self._request(
+                "GET",
+                f"/api/users/by-username/{quote(username, safe='')}",
+            )
+            data = self._unwrap(result.data)
+
+            if isinstance(data, dict) and isinstance(data.get("user"), dict):
+                return data["user"]
+            if isinstance(data, dict):
+                return data
+
         except RemnawaveAPIError as exc:
             if exc.status_code != 404:
                 raise
 
-        users_data = await self.get_all_users()
-        for key in ("users", "items", "data"):
-            items = users_data.get(key)
-            if isinstance(items, list):
-                for item in items:
-                    if isinstance(item, dict):
-                        item_uuid = item.get("uuid") or item.get("id")
-                        if str(item_uuid) == str(user_uuid):
-                            return item
+        username_cmp = username.casefold()
+
+        async for item in self._iter_all_users():
+            item_username = item.get("username")
+            if (
+                isinstance(item_username, str)
+                and item_username.casefold() == username_cmp
+            ):
+                return item
 
         return None
 
-    async def get_user_by_username(self, username: str) -> dict[str, Any] | None:
-        result = await self._request(
-            "GET",
-            f"/api/users/by-username/{quote(username, safe='')}",
-        )
-        data = self._unwrap(result.data)
+    async def get_user_by_short_uuid(
+        self,
+        short_uuid: str,
+    ) -> dict[str, Any] | None:
+        try:
+            result = await self._request(
+                "GET",
+                f"/api/users/by-short-uuid/{quote(short_uuid, safe='')}",
+            )
+            data = self._unwrap(result.data)
 
-        if isinstance(data, dict) and isinstance(data.get("user"), dict):
-            return data["user"]
-        if isinstance(data, dict):
-            return data
-        return None
+            if isinstance(data, dict) and isinstance(data.get("user"), dict):
+                return data["user"]
+            if isinstance(data, dict):
+                return data
 
-    async def get_user_by_short_uuid(self, short_uuid: str) -> dict[str, Any] | None:
-        result = await self._request(
-            "GET",
-            f"/api/users/by-short-uuid/{quote(short_uuid, safe='')}",
-        )
-        data = self._unwrap(result.data)
+        except RemnawaveAPIError as exc:
+            if exc.status_code != 404:
+                raise
 
-        if isinstance(data, dict) and isinstance(data.get("user"), dict):
-            return data["user"]
-        if isinstance(data, dict):
-            return data
+        async for item in self._iter_all_users():
+            item_short_uuid = item.get("shortUuid") or item.get("shortUUID")
+            if (
+                item_short_uuid is not None
+                and str(item_short_uuid) == str(short_uuid)
+            ):
+                return item
+
         return None
 
     async def find_user(
         self,
         *,
-        uuid: str | None = None,
+        uuid: str | int | None = None,
         username: str | None = None,
         short_uuid: str | None = None,
         telegram_id: int | None = None,
     ) -> dict[str, Any] | None:
-        if uuid:
-            return await self.get_user_by_uuid(uuid)
-        if username:
-            return await self.get_user_by_username(username)
+        if uuid is not None:
+            user = await self.get_user_by_id(uuid)
+            if user is not None:
+                return user
+
         if short_uuid:
             return await self.get_user_by_short_uuid(short_uuid)
 
         if telegram_id is not None:
-            users_data = await self.get_all_users()
-            for key in ("users", "items", "data"):
-                items = users_data.get(key)
-                if isinstance(items, list):
-                    for item in items:
-                        if isinstance(item, dict) and str(item.get("telegramId")) == str(telegram_id):
-                            return item
+            async for item in self._iter_all_users():
+                value = item.get("telegramId")
+                if value is not None and str(value) == str(telegram_id):
+                    return item
+
+        if username:
+            return await self.get_user_by_username(username)
 
         return None
 
@@ -507,7 +634,7 @@ class RemnawaveClient:
     async def update_user(
         self,
         *,
-        uuid: str,
+        uuid: str | int,
         username: str | None = None,
         status: str | None = None,
         traffic_limit_bytes: int | None = None,
@@ -519,7 +646,11 @@ class RemnawaveClient:
         active_internal_squads: list[str] | None = None,
         raw_payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        payload: dict[str, Any] = {"uuid": uuid}
+        user_id = self._coerce_user_id(uuid)
+        if user_id is None:
+            raise RemnawaveAPIError(f"Invalid Remnawave user id: {uuid}")
+
+        payload: dict[str, Any] = {"id": user_id}
 
         if username is not None:
             payload["username"] = username
@@ -543,7 +674,11 @@ class RemnawaveClient:
         if raw_payload:
             payload.update(raw_payload)
 
-        result = await self._request("PATCH", "/api/users/", json=payload)
+        result = await self._request(
+            "PATCH",
+            "/api/users",
+            json=payload,
+        )
         data = self._unwrap(result.data)
 
         if isinstance(data, dict) and isinstance(data.get("user"), dict):
@@ -556,32 +691,52 @@ class RemnawaveClient:
             payload=data,
         )
 
-    async def delete_user(self, user_uuid: str) -> None:
+    async def delete_user(self, user_uuid: str | int) -> None:
+        user_id = self._coerce_user_id(user_uuid)
+        if user_id is None:
+            raise RemnawaveAPIError(f"Invalid Remnawave user id: {user_uuid}")
+
         await self._request(
             "DELETE",
-            f"/api/users/{quote(user_uuid, safe='')}",
+            f"/api/users/{user_id}",
             expected_status=(200, 204),
         )
 
-    async def set_user_active(self, user_uuid: str, is_active: bool) -> dict[str, Any]:
+    async def set_user_active(
+        self,
+        user_uuid: str | int,
+        is_active: bool,
+    ) -> dict[str, Any]:
         return await self.update_user(
             uuid=user_uuid,
             status="ACTIVE" if is_active else "DISABLED",
         )
 
-    async def set_user_device_limit(self, user_uuid: str, limit: int) -> dict[str, Any]:
+    async def set_user_device_limit(
+        self,
+        user_uuid: str | int,
+        limit: int,
+    ) -> dict[str, Any]:
         return await self.update_user(
             uuid=user_uuid,
             hwid_device_limit=limit,
         )
 
-    async def set_user_expire_at(self, user_uuid: str, expire_at_iso: str) -> dict[str, Any]:
+    async def set_user_expire_at(
+        self,
+        user_uuid: str | int,
+        expire_at_iso: str,
+    ) -> dict[str, Any]:
         return await self.update_user(
             uuid=user_uuid,
             expire_at=expire_at_iso,
         )
 
-    async def set_user_traffic_limit(self, user_uuid: str, traffic_limit_bytes: int) -> dict[str, Any]:
+    async def set_user_traffic_limit(
+        self,
+        user_uuid: str | int,
+        traffic_limit_bytes: int,
+    ) -> dict[str, Any]:
         return await self.update_user(
             uuid=user_uuid,
             traffic_limit_bytes=traffic_limit_bytes,
@@ -591,53 +746,106 @@ class RemnawaveClient:
     # Subscriptions
     # -------------------------------------------------------------------------
 
-    async def get_subscription_info_by_short_uuid(self, short_uuid: str) -> dict[str, Any]:
+    async def get_subscription_info_by_short_uuid(
+        self,
+        short_uuid: str,
+    ) -> dict[str, Any]:
         result = await self._request(
             "GET",
             f"/api/subscriptions/by-short-uuid/{quote(short_uuid, safe='')}",
         )
         data = self._unwrap(result.data)
+
         if isinstance(data, dict):
             return data
-        raise RemnawaveAPIError("Unexpected subscription response format", payload=data)
 
-    async def get_subscription_info_by_uuid(self, subscription_uuid: str) -> dict[str, Any]:
+        raise RemnawaveAPIError(
+            "Unexpected subscription response format",
+            payload=data,
+        )
+
+    async def get_subscription_info_by_id(
+        self,
+        user_id: str | int,
+    ) -> dict[str, Any]:
+        numeric_id = self._coerce_user_id(user_id)
+        if numeric_id is None:
+            raise RemnawaveAPIError(f"Invalid Remnawave user id: {user_id}")
+
         result = await self._request(
             "GET",
-            f"/api/subscriptions/by-uuid/{quote(subscription_uuid, safe='')}",
+            f"/api/subscriptions/by-id/{numeric_id}",
         )
         data = self._unwrap(result.data)
+
         if isinstance(data, dict):
             return data
-        raise RemnawaveAPIError("Unexpected subscription response format", payload=data)
 
-    async def get_subscription_url_for_user(self, user_uuid: str) -> str:
-        user = await self.get_user_by_uuid(user_uuid)
+        raise RemnawaveAPIError(
+            "Unexpected subscription response format",
+            payload=data,
+        )
+
+    async def get_subscription_info_by_uuid(
+        self,
+        subscription_uuid: str,
+    ) -> dict[str, Any]:
+        numeric_id = self._coerce_user_id(subscription_uuid)
+        if numeric_id is None:
+            raise RemnawaveAPIError(
+                "Remnawave 3.x no longer supports subscription lookup by UUID"
+            )
+
+        return await self.get_subscription_info_by_id(numeric_id)
+
+    async def get_subscription_url_for_user(
+        self,
+        user_uuid: str | int,
+    ) -> str:
+        user = await self.get_user_by_id(user_uuid)
+
         if not user:
             raise RemnawaveAPIError(f"User not found: {user_uuid}")
 
-        for key in ("subscriptionUrl", "subscriptionURL", "subscription_url", "subUrl"):
+        for key in (
+            "subscriptionUrl",
+            "subscriptionURL",
+            "subscription_url",
+            "subUrl",
+        ):
             value = user.get(key)
             if isinstance(value, str) and value.strip():
-                return value
+                return value.strip()
 
         short_uuid = user.get("shortUuid") or user.get("shortUUID")
+
         if isinstance(short_uuid, str) and short_uuid.strip():
             sub_data = await self.get_subscription_info_by_short_uuid(short_uuid)
-            for key in ("subscriptionUrl", "url", "subscriptionURL", "subscription_url"):
-                value = sub_data.get(key)
-                if isinstance(value, str) and value.strip():
-                    return value
-            return f"{self.api_base_url}/api/subscriptions/by-short-uuid/{quote(short_uuid, safe='')}"
 
-        subscription_uuid = user.get("subscriptionUuid") or user.get("subscriptionUUID")
-        if isinstance(subscription_uuid, str) and subscription_uuid.strip():
-            sub_data = await self.get_subscription_info_by_uuid(subscription_uuid)
-            for key in ("subscriptionUrl", "url", "subscriptionURL", "subscription_url"):
+            for key in (
+                "subscriptionUrl",
+                "url",
+                "subscriptionURL",
+                "subscription_url",
+            ):
                 value = sub_data.get(key)
                 if isinstance(value, str) and value.strip():
-                    return value
-            return f"{self.api_base_url}/api/subscriptions/by-uuid/{quote(subscription_uuid, safe='')}"
+                    return value.strip()
+
+        user_id = user.get("id")
+
+        if user_id is not None:
+            sub_data = await self.get_subscription_info_by_id(user_id)
+
+            for key in (
+                "subscriptionUrl",
+                "url",
+                "subscriptionURL",
+                "subscription_url",
+            ):
+                value = sub_data.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
 
         raise RemnawaveAPIError(
             "Could not determine subscription URL from user data",
@@ -648,32 +856,37 @@ class RemnawaveClient:
     # Traffic
     # -------------------------------------------------------------------------
 
-    async def get_user_bandwidth_stats_legacy(self, user_uuid: str) -> dict[str, Any]:
-        result = await self._request(
-            "GET",
-            f"/api/bandwidth-stats/users/{quote(user_uuid, safe='')}/legacy",
-        )
-        data = self._unwrap(result.data)
-        if isinstance(data, dict):
-            return data
-        raise RemnawaveAPIError("Unexpected bandwidth stats response format", payload=data)
+    async def get_user_bandwidth_stats_legacy(
+        self,
+        user_uuid: str | int,
+    ) -> dict[str, Any]:
+        user = await self.get_user_by_id(user_uuid)
 
-    async def get_user_total_traffic(self, user_uuid: str) -> dict[str, Any]:
+        if not user:
+            raise RemnawaveAPIError(f"User not found: {user_uuid}")
+
+        traffic = user.get("userTraffic")
+        return traffic if isinstance(traffic, dict) else {}
+
+    async def get_user_total_traffic(
+        self,
+        user_uuid: str | int,
+    ) -> dict[str, Any]:
         stats = await self.get_user_bandwidth_stats_legacy(user_uuid)
 
         total_used = (
-            stats.get("totalBytes")
+            stats.get("usedTrafficBytes")
+            or stats.get("lifetimeUsedTrafficBytes")
+            or stats.get("totalBytes")
             or stats.get("usedBytes")
             or 0
         )
-        uplink = stats.get("uplinkBytes") or stats.get("upBytes") or 0
-        downlink = stats.get("downlinkBytes") or stats.get("downBytes") or 0
 
         return {
             "raw": stats,
             "total_used_bytes": total_used,
-            "uplink_bytes": uplink,
-            "downlink_bytes": downlink,
+            "uplink_bytes": 0,
+            "downlink_bytes": 0,
         }
 
     # -------------------------------------------------------------------------
@@ -685,27 +898,91 @@ class RemnawaveClient:
         *,
         page: int | None = None,
         size: int | None = None,
-        user_uuid: str | None = None,
-        username: str | None = None,
     ) -> dict[str, Any]:
+        """
+        Получает страницу HWID-устройств Remnawave.
+
+        В текущей версии Remnawave фильтрация через userUuid может
+        игнорироваться API, поэтому привязка к конкретному пользователю
+        выполняется отдельно в list_user_devices() по числовому userId.
+        """
         params: dict[str, Any] = {}
+
         if page is not None:
             params["page"] = page
+
         if size is not None:
             params["size"] = size
-        if user_uuid is not None:
-            params["userUuid"] = user_uuid
-        if username is not None:
-            params["username"] = username
 
-        result = await self._request("GET", "/api/hwid/devices", params=params or None)
+        result = await self._request(
+            "GET",
+            "/api/hwid/devices",
+            params=params or None,
+        )
         data = self._unwrap(result.data)
 
         if isinstance(data, dict):
             return data
 
-        items = self._pick_first_list(data)
-        return {"items": items, "total": len(items)}
+        devices = self._pick_first_list(
+            data,
+            "devices",
+            "items",
+            "data",
+        )
+
+        return {
+            "devices": devices,
+            "total": len(devices),
+        }
+
+    @staticmethod
+    def _extract_hwid_devices(
+        data: Any,
+    ) -> list[dict[str, Any]]:
+        """
+        Нормализует возможные форматы ответа HWID API.
+        """
+        if isinstance(data, list):
+            return [
+                item
+                for item in data
+                if isinstance(item, dict)
+            ]
+
+        if not isinstance(data, dict):
+            return []
+
+        for key in (
+            "devices",
+            "items",
+            "data",
+        ):
+            value = data.get(key)
+
+            if isinstance(value, list):
+                return [
+                    item
+                    for item in value
+                    if isinstance(item, dict)
+                ]
+
+            if isinstance(value, dict):
+                for nested_key in (
+                    "devices",
+                    "items",
+                    "data",
+                ):
+                    nested = value.get(nested_key)
+
+                    if isinstance(nested, list):
+                        return [
+                            item
+                            for item in nested
+                            if isinstance(item, dict)
+                        ]
+
+        return []
 
     async def list_user_devices(
         self,
@@ -713,84 +990,144 @@ class RemnawaveClient:
         user_uuid: str | None = None,
         username: str | None = None,
     ) -> list[dict[str, Any]]:
-        data = await self.get_all_hwid_devices(user_uuid=user_uuid, username=username)
+        """
+        Возвращает HWID-устройства конкретного пользователя.
 
-        items = self._pick_first_list(data, "items", "devices", "data")
-        if not items:
-            result: list[dict[str, Any]] = []
-            if isinstance(data, dict):
-                for value in data.values():
-                    if isinstance(value, list):
-                        result.extend([item for item in value if isinstance(item, dict)])
-            items = result
+        HWID endpoint Remnawave возвращает у устройства числовое поле
+        userId, а пользователь в остальной части API идентифицируется UUID.
+        Поэтому сначала получаем пользователя и его внутренний числовой id,
+        затем фильтруем устройства по device.userId.
+        """
+        if not user_uuid and not username:
+            raise ValueError(
+                "Необходимо передать user_uuid или username"
+            )
+
+        remote_user: dict[str, Any] | None = None
+
+        if user_uuid:
+            remote_user = await self.get_user_by_uuid(
+                user_uuid
+            )
+
+        if remote_user is None and username:
+            remote_user = await self.get_user_by_username(
+                username
+            )
+
+        if remote_user is None:
+            return []
+
+        numeric_user_id = remote_user.get("id")
+
+        if numeric_user_id is None:
+            return []
 
         filtered: list[dict[str, Any]] = []
+        seen_hwids: set[str] = set()
 
-        for item in items:
-            if not isinstance(item, dict):
-                continue
+        page = 1
+        size = 100
 
-            if user_uuid:
-                item_user_uuid = (
-                    item.get("userUuid")
-                    or item.get("user_uuid")
-                    or item.get("userId")
-                    or item.get("user_id")
+        # Защита на случай, если API игнорирует пагинацию и каждый раз
+        # возвращает одну и ту же полную выборку.
+        previous_page_signature: tuple[str, ...] | None = None
+
+        while True:
+            data = await self.get_all_hwid_devices(
+                page=page,
+                size=size,
+            )
+
+            devices = self._extract_hwid_devices(
+                data
+            )
+
+            if not devices:
+                break
+
+            current_signature = tuple(
+                str(item.get("hwid") or "")
+                for item in devices[:10]
+            )
+
+            if (
+                previous_page_signature is not None
+                and current_signature == previous_page_signature
+            ):
+                break
+
+            previous_page_signature = current_signature
+
+            for item in devices:
+                item_user_id = (
+                    item.get("userId")
+                    if item.get("userId") is not None
+                    else item.get("user_id")
                 )
-                nested_user = item.get("user")
-                nested_user_uuid = None
-                if isinstance(nested_user, dict):
-                    nested_user_uuid = (
-                        nested_user.get("uuid")
-                        or nested_user.get("userUuid")
-                        or nested_user.get("id")
-                    )
 
-                if str(item_user_uuid) != str(user_uuid) and str(nested_user_uuid) != str(user_uuid):
+                if str(item_user_id) != str(numeric_user_id):
                     continue
 
-            if username:
-                item_username = item.get("username")
-                nested_user = item.get("user")
-                nested_username = nested_user.get("username") if isinstance(nested_user, dict) else None
+                hwid = item.get("hwid")
 
-                if item_username != username and nested_username != username:
+                if not isinstance(hwid, str):
                     continue
 
-            filtered.append(item)
+                hwid = hwid.strip()
+
+                if not hwid or hwid in seen_hwids:
+                    continue
+
+                seen_hwids.add(hwid)
+                filtered.append(item)
+
+            total = data.get("total") if isinstance(data, dict) else None
+
+            # Некоторые версии API возвращают всю выборку сразу, даже если
+            # переданы page/size. В таком случае len(devices) может быть >= total.
+            if isinstance(total, int) and total >= 0:
+                if len(devices) >= total:
+                    break
+
+                if page * size >= total:
+                    break
+
+            # Если total отсутствует, короткая страница считается последней.
+            if not isinstance(total, int) and len(devices) < size:
+                break
+
+            page += 1
+
+            if page > 100:
+                break
 
         return filtered
-    
+
     async def get_user_devices_with_stats(
-            self,
-            *,
-            user_uuid: str | None = None,
-            username: str | None = None,
-        ) -> list[dict[str, Any]]:
-            devices = await self.list_user_devices(user_uuid=user_uuid, username=username)
-            enriched: list[dict[str, Any]] = []
+        self,
+        *,
+        user_uuid: str | None = None,
+        username: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Совместимый метод для старого кода.
 
-            for device in devices:
-                hwid = device.get("hwid")
-                if not isinstance(hwid, str) or not hwid.strip():
-                    enriched.append(device)
-                    continue
+        Трафик устройств в пользовательском интерфейсе больше не используется,
+        поэтому не выполняем отдельный stats-запрос для каждого HWID.
+        """
+        return await self.list_user_devices(
+            user_uuid=user_uuid,
+            username=username,
+        )
 
-                try:
-                    stats = await self.get_hwid_device_stats(hwid)
-                except Exception:
-                    stats = None
-
-                enriched.append(
-                    {
-                        **device,
-                        "stats": stats,
-                    }
-                )
-
-            return enriched
-
-    async def get_hwid_device_stats(self, hwid: str) -> dict[str, Any] | None:
+    async def get_hwid_device_stats(
+        self,
+        hwid: str,
+    ) -> dict[str, Any] | None:
+        """
+        Оставлено для административных функций.
+        """
         candidates = (
             f"/api/hwid/devices/stats/{quote(hwid, safe='')}",
             f"/api/hwid/devices/{quote(hwid, safe='')}/stats",
@@ -798,17 +1135,26 @@ class RemnawaveClient:
 
         for path in candidates:
             try:
-                result = await self._request("GET", path)
+                result = await self._request(
+                    "GET",
+                    path,
+                )
                 data = self._unwrap(result.data)
+
                 if isinstance(data, dict):
                     return data
+
             except RemnawaveAPIError as exc:
                 if exc.status_code == 404:
                     continue
                 raise
 
         return None
-    async def reset_hwid_device(self, hwid: str) -> dict[str, Any] | None:
+
+    async def reset_hwid_device(
+        self,
+        hwid: str,
+    ) -> dict[str, Any] | None:
         candidates = (
             f"/api/hwid/devices/reset/{quote(hwid, safe='')}",
             f"/api/hwid/devices/{quote(hwid, safe='')}/reset",
@@ -821,30 +1167,94 @@ class RemnawaveClient:
                 result = await self._request(
                     "POST",
                     path,
-                    expected_status=(200, 201, 204),
+                    expected_status=(
+                        200,
+                        201,
+                        204,
+                    ),
                 )
-                return self._unwrap(result.data) if result.data is not None else None
+
+                if result.data is None:
+                    return None
+
+                data = self._unwrap(result.data)
+
+                if isinstance(data, dict):
+                    return data
+
+                return None
+
             except Exception as exc:
                 last_error = exc
 
         if last_error:
             raise last_error
+
         return None
 
-    async def delete_hwid_device(self, hwid: str) -> None:
-        candidates = (
-            f"/api/hwid/devices/{quote(hwid, safe='')}",
-            f"/api/hwid/devices/delete/{quote(hwid, safe='')}",
+    async def delete_hwid_device(
+        self,
+        *,
+        hwid: str,
+        user_uuid: str | int,
+    ) -> None:
+        if not hwid or not hwid.strip():
+            raise ValueError("HWID не может быть пустым")
+
+        user_id = self._coerce_user_id(user_uuid)
+
+        if user_id is None:
+            raise ValueError("Не удалось определить numeric userId")
+
+        await self._request(
+            "POST",
+            "/api/hwid/devices/delete",
+            json={
+                "hwid": hwid.strip(),
+                "userId": user_id,
+            },
+            expected_status=(200, 201, 204),
         )
 
-        last_error: Exception | None = None
+    async def delete_all_user_hwid_devices(
+        self,
+        *,
+        user_uuid: str | int | None = None,
+        username: str | None = None,
+    ) -> int:
+        if user_uuid is None and not username:
+            raise ValueError("Необходимо передать user id или username")
 
-        for path in candidates:
-            try:
-                await self._request("DELETE", path, expected_status=(200, 204))
-                return
-            except Exception as exc:
-                last_error = exc
+        remote_user: dict[str, Any] | None = None
 
-        if last_error:
-            raise last_error
+        if user_uuid is not None:
+            remote_user = await self.get_user_by_id(user_uuid)
+
+        if remote_user is None and username:
+            remote_user = await self.get_user_by_username(username)
+
+        if remote_user is None:
+            return 0
+
+        remote_id = remote_user.get("id")
+
+        if remote_id is None:
+            raise ValueError("Не удалось определить userId пользователя Remnawave")
+
+        devices = await self.list_user_devices(user_uuid=str(remote_id))
+        deleted = 0
+
+        for device in devices:
+            hwid = device.get("hwid")
+
+            if not isinstance(hwid, str) or not hwid.strip():
+                continue
+
+            await self.delete_hwid_device(
+                hwid=hwid.strip(),
+                user_uuid=str(remote_id),
+            )
+            deleted += 1
+
+        return deleted
+

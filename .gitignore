@@ -5,3 +5,21 @@ __pycache__/
 app.db
 .idea/
 .vscode/
+# Backups
+*.backup
+*.backup-*
+*.backup-*
+*.bak
+*backup-*
+*_backup.py
+
+# Local archives / staging files
+*.zip
+admin_stage.txt
+admin_final_audit.txt
+PATCH_*.txt
+
+# Runtime logs
+logs/
+*.log
+app/bot/keyboards/user1.py

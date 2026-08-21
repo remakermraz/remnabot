@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime
 
 from sqlalchemy import select
@@ -18,7 +19,9 @@ class DeviceService:
         self.remnawave = RemnawaveClient()
 
     @staticmethod
-    def _parse_remote_datetime(value: str | None) -> datetime | None:
+    def _parse_remote_datetime(
+        value: str | None,
+    ) -> datetime | None:
         if not value:
             return None
 
@@ -30,7 +33,9 @@ class DeviceService:
             return None
 
     @staticmethod
-    def _extract_device_name(device_data: dict) -> str | None:
+    def _extract_device_name(
+        device_data: dict,
+    ) -> str | None:
         for key in (
             "deviceName",
             "device_name",
@@ -48,7 +53,12 @@ class DeviceService:
 
         nested = device_data.get("device")
         if isinstance(nested, dict):
-            for key in ("name", "deviceName", "deviceModel", "model"):
+            for key in (
+                "name",
+                "deviceName",
+                "deviceModel",
+                "model",
+            ):
                 value = nested.get(key)
                 if isinstance(value, str) and value.strip():
                     return value.strip()
@@ -56,7 +66,9 @@ class DeviceService:
         return None
 
     @staticmethod
-    def _extract_platform(device_data: dict) -> str | None:
+    def _extract_platform(
+        device_data: dict,
+    ) -> str | None:
         for key in (
             "platform",
             "os",
@@ -73,7 +85,11 @@ class DeviceService:
 
         nested = device_data.get("device")
         if isinstance(nested, dict):
-            for key in ("platform", "os", "deviceOs"):
+            for key in (
+                "platform",
+                "os",
+                "deviceOs",
+            ):
                 value = nested.get(key)
                 if isinstance(value, str) and value.strip():
                     return value.strip()
@@ -81,24 +97,72 @@ class DeviceService:
         return None
 
     @staticmethod
-    def _extract_last_seen(device_data: dict) -> datetime | None:
-        for key in ("lastSeenAt", "last_seen_at", "updatedAt", "createdAt"):
+    def _extract_os_version(
+        device_data: dict,
+    ) -> str | None:
+        for key in (
+            "osVersion",
+            "os_version",
+            "version",
+            "verOs",
+            "ver_os",
+        ):
+            value = device_data.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+
+        return None
+
+    @staticmethod
+    def _extract_last_seen(
+        device_data: dict,
+    ) -> datetime | None:
+        for key in (
+            "lastSeenAt",
+            "last_seen_at",
+            "updatedAt",
+            "createdAt",
+        ):
             value = device_data.get(key)
             if isinstance(value, str) and value.strip():
                 parsed = DeviceService._parse_remote_datetime(value)
                 if parsed is not None:
                     return parsed
+
         return None
 
     @staticmethod
-    def _extract_used_bytes(device_data: dict) -> int | None:
-        for key in ("usedBytes", "used_bytes", "totalBytes", "bytes"):
+    def _extract_used_bytes(
+        device_data: dict,
+    ) -> int | None:
+        for key in (
+            "usedBytes",
+            "used_bytes",
+            "totalBytes",
+            "bytes",
+        ):
             value = device_data.get(key)
             if isinstance(value, int):
                 return value
             if isinstance(value, float):
                 return int(value)
+
         return None
+
+    @staticmethod
+    def _device_token(
+        hwid: str,
+    ) -> str:
+        """
+        Короткий безопасный идентификатор для Telegram callback_data.
+
+        Сам HWID в callback не передаётся, поэтому мы не упираемся
+        в лимит Telegram 64 bytes и не доверяем произвольному HWID
+        от клиента.
+        """
+        return hashlib.sha256(
+            hwid.encode("utf-8")
+        ).hexdigest()[:16]
 
     async def _get_local_device_by_hwid(
         self,
@@ -119,9 +183,14 @@ class DeviceService:
         *,
         tg_user_id: int,
     ) -> list[Device]:
-        local_user = await self.user_repo.get_by_tg_id(tg_user_id)
+        local_user = await self.user_repo.get_by_tg_id(
+            tg_user_id
+        )
+
         if not local_user or not local_user.remnawave_user_id:
-            raise ValueError("Пользователь не найден")
+            raise ValueError(
+                "Пользователь не найден"
+            )
 
         remote_devices = await self.remnawave.list_user_devices(
             user_uuid=local_user.remnawave_user_id,
@@ -129,13 +198,16 @@ class DeviceService:
 
         existing_devices = {
             device.hwid: device
-            for device in await self.device_repo.list_by_user_id(local_user.id)
+            for device in await self.device_repo.list_by_user_id(
+                local_user.id
+            )
         }
 
         remote_hwids: set[str] = set()
 
         for item in remote_devices:
             hwid = item.get("hwid")
+
             if not isinstance(hwid, str) or not hwid.strip():
                 continue
 
@@ -143,6 +215,7 @@ class DeviceService:
             remote_hwids.add(hwid)
 
             device = existing_devices.get(hwid)
+
             if device is None:
                 device = Device(
                     user_id=local_user.id,
@@ -155,6 +228,7 @@ class DeviceService:
             device.last_seen_at = self._extract_last_seen(item)
 
             extracted_used = self._extract_used_bytes(item)
+
             if extracted_used is not None and extracted_used > 0:
                 device.used_bytes = extracted_used
 
@@ -164,76 +238,41 @@ class DeviceService:
 
         await self.session.commit()
 
-        return await self.device_repo.list_by_user_id(local_user.id)
+        return await self.device_repo.list_by_user_id(
+            local_user.id
+        )
 
     async def list_local_devices(
         self,
         *,
         tg_user_id: int,
     ) -> list[Device]:
-        local_user = await self.user_repo.get_by_tg_id(tg_user_id)
+        local_user = await self.user_repo.get_by_tg_id(
+            tg_user_id
+        )
+
         if not local_user:
             return []
-        return await self.device_repo.list_by_user_id(local_user.id)
+
+        return await self.device_repo.list_by_user_id(
+            local_user.id
+        )
 
     async def get_user_devices_with_stats(
         self,
         *,
         tg_user_id: int,
     ) -> list[dict]:
-        local_user = await self.user_repo.get_by_tg_id(tg_user_id)
-        if not local_user or not local_user.remnawave_user_id:
-            raise ValueError("Пользователь не найден")
+        """
+        Оставлено для совместимости со старым кодом.
 
-        remote_devices = await self.remnawave.get_user_devices_with_stats(
-            user_uuid=local_user.remnawave_user_id,
+        Пользовательский UI больше не показывает трафик устройств,
+        поэтому возвращаем обычный summary.
+        """
+        summary = await self.get_devices_summary(
+            tg_user_id=tg_user_id
         )
-
-        synced_devices = await self.sync_user_devices(tg_user_id=tg_user_id)
-        local_by_hwid = {device.hwid: device for device in synced_devices}
-
-        result: list[dict] = []
-
-        for item in remote_devices:
-            hwid = item.get("hwid")
-            if not isinstance(hwid, str) or not hwid.strip():
-                continue
-
-            local_device = local_by_hwid.get(hwid)
-            stats = item.get("stats") if isinstance(item.get("stats"), dict) else None
-
-            device_used = None
-            if stats:
-                for key in ("usedBytes", "totalBytes", "bytes", "total"):
-                    value = stats.get(key)
-                    if isinstance(value, (int, float)):
-                        device_used = int(value)
-                        break
-
-            if device_used is None and local_device is not None:
-                device_used = local_device.used_bytes
-
-            result.append(
-                {
-                    "hwid": hwid,
-                    "device_name": (
-                        self._extract_device_name(item)
-                        or (local_device.device_name if local_device else None)
-                    ),
-                    "platform": (
-                        self._extract_platform(item)
-                        or (local_device.platform if local_device else None)
-                    ),
-                    "last_seen_at": (
-                        self._extract_last_seen(item)
-                        or (local_device.last_seen_at if local_device else None)
-                    ),
-                    "used_bytes": device_used,
-                    "stats": stats,
-                }
-            )
-
-        return result
+        return summary["devices"]
 
     async def delete_device(
         self,
@@ -241,20 +280,47 @@ class DeviceService:
         tg_user_id: int,
         hwid: str,
     ) -> bool:
-        local_user = await self.user_repo.get_by_tg_id(tg_user_id)
-        if not local_user or not local_user.remnawave_user_id:
-            raise ValueError("Пользователь не найден")
+        local_user = await self.user_repo.get_by_tg_id(
+            tg_user_id
+        )
 
-        await self.remnawave.delete_hwid_device(hwid)
+        if not local_user or not local_user.remnawave_user_id:
+            raise ValueError(
+                "Пользователь не найден"
+            )
+
+        # Обязательно проверяем принадлежность HWID текущему пользователю.
+        remote_devices = await self.remnawave.list_user_devices(
+            user_uuid=local_user.remnawave_user_id,
+        )
+
+        belongs_to_user = any(
+            isinstance(item.get("hwid"), str)
+            and item.get("hwid").strip() == hwid
+            for item in remote_devices
+        )
+
+        if not belongs_to_user:
+            raise ValueError(
+                "Устройство не найдено или больше не принадлежит пользователю"
+            )
+
+        await self.remnawave.delete_hwid_device(
+            hwid=hwid,
+            user_uuid=local_user.remnawave_user_id,
+        )
 
         local_device = await self._get_local_device_by_hwid(
             user_id=local_user.id,
             hwid=hwid,
         )
-        if local_device:
-            await self.session.delete(local_device)
-            await self.session.commit()
 
+        if local_device:
+            await self.session.delete(
+                local_device
+            )
+
+        await self.session.commit()
         return True
 
     async def delete_all_devices(
@@ -262,17 +328,27 @@ class DeviceService:
         *,
         tg_user_id: int,
     ) -> bool:
-        local_user = await self.user_repo.get_by_tg_id(tg_user_id)
+        local_user = await self.user_repo.get_by_tg_id(
+            tg_user_id
+        )
+
         if not local_user or not local_user.remnawave_user_id:
-            raise ValueError("Пользователь не найден")
+            raise ValueError(
+                "Пользователь не найден"
+            )
 
         await self.remnawave.delete_all_user_hwid_devices(
             user_uuid=local_user.remnawave_user_id,
         )
 
-        devices = await self.device_repo.list_by_user_id(local_user.id)
+        devices = await self.device_repo.list_by_user_id(
+            local_user.id
+        )
+
         for device in devices:
-            await self.session.delete(device)
+            await self.session.delete(
+                device
+            )
 
         await self.session.commit()
         return True
@@ -282,15 +358,109 @@ class DeviceService:
         *,
         tg_user_id: int,
     ) -> dict:
-        devices = await self.get_user_devices_with_stats(tg_user_id=tg_user_id)
-
-        total_used_bytes = sum(
-            int(device.get("used_bytes", 0))
-            for device in devices
-            if device.get("used_bytes") is not None
+        local_user = await self.user_repo.get_by_tg_id(
+            tg_user_id
         )
+
+        if not local_user or not local_user.remnawave_user_id:
+            raise ValueError(
+                "Пользователь не найден"
+            )
+
+        remote_devices = await self.remnawave.list_user_devices(
+            user_uuid=local_user.remnawave_user_id,
+        )
+
+        # Синхронизируем локальный кэш.
+        synced_devices = await self.sync_user_devices(
+            tg_user_id=tg_user_id
+        )
+
+        local_by_hwid = {
+            device.hwid: device
+            for device in synced_devices
+        }
+
+        devices: list[dict] = []
+
+        for item in remote_devices:
+            hwid = item.get("hwid")
+
+            if not isinstance(hwid, str) or not hwid.strip():
+                continue
+
+            hwid = hwid.strip()
+            local_device = local_by_hwid.get(hwid)
+
+            devices.append(
+                {
+                    "token": self._device_token(hwid),
+                    "hwid": hwid,
+                    "device_name": (
+                        self._extract_device_name(item)
+                        or (
+                            local_device.device_name
+                            if local_device
+                            else None
+                        )
+                    ),
+                    "platform": (
+                        self._extract_platform(item)
+                        or (
+                            local_device.platform
+                            if local_device
+                            else None
+                        )
+                    ),
+                    "os_version": self._extract_os_version(item),
+                    "last_seen_at": (
+                        self._extract_last_seen(item)
+                        or (
+                            local_device.last_seen_at
+                            if local_device
+                            else None
+                        )
+                    ),
+                }
+            )
+
         return {
             "count": len(devices),
-            "total_used_bytes": total_used_bytes,
             "devices": devices,
         }
+
+    async def get_device_by_token(
+        self,
+        *,
+        tg_user_id: int,
+        token: str,
+    ) -> dict:
+        summary = await self.get_devices_summary(
+            tg_user_id=tg_user_id
+        )
+
+        for device in summary["devices"]:
+            if device.get("token") == token:
+                return device
+
+        raise ValueError(
+            "Устройство не найдено"
+        )
+
+    async def delete_device_by_token(
+        self,
+        *,
+        tg_user_id: int,
+        token: str,
+    ) -> dict:
+        device = await self.get_device_by_token(
+            tg_user_id=tg_user_id,
+            token=token,
+        )
+
+        await self.delete_device(
+            tg_user_id=tg_user_id,
+            hwid=device["hwid"],
+        )
+
+        return device

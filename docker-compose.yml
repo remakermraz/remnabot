@@ -1,11 +1,59 @@
-version: "3.9"
-
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: remnabot_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-remnabot}
+      POSTGRES_USER: ${POSTGRES_USER:-remnabot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - remnabot_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-remnabot} -d ${POSTGRES_DB:-remnabot}"
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - remnabot
+
   bot:
     build: .
-    container_name: vpn_bot
+    container_name: remnabot_bot
     restart: unless-stopped
     env_file:
       - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - remnabot
     volumes:
-      - ./:/app
+      - remnabot_logs:/app/logs
+
+  worker:
+    build: .
+    container_name: remnabot_worker
+    restart: unless-stopped
+    command: python -m app.workers.provisioning
+    env_file:
+      - .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - remnabot
+    volumes:
+      - remnabot_logs:/app/logs
+
+volumes:
+  remnabot_postgres_data:
+  remnabot_logs:
+
+networks:
+  remnabot:
+    driver: bridge

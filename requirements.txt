@@ -1,5 +1,6 @@
 aiogram==3.18.0
 sqlalchemy==2.0.38
+asyncpg==0.30.0
 aiosqlite==0.21.0
 httpx==0.28.1
 pydantic==2.10.6
